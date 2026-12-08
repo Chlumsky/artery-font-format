@@ -6,11 +6,11 @@ namespace artery_font {
 namespace internal {
 
 inline int fileRead(void *buffer, int length, void *file) {
-    return fread(buffer, 1, length, reinterpret_cast<FILE *>(file));
+    return int(fread(buffer, 1, length, reinterpret_cast<FILE *>(file)));
 }
 
 inline int fileWrite(const void *buffer, int length, void *file) {
-    return fwrite(buffer, 1, length, reinterpret_cast<FILE *>(file));
+    return int(fwrite(buffer, 1, length, reinterpret_cast<FILE *>(file)));
 }
 
 }

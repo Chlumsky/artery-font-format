@@ -12,6 +12,7 @@ namespace internal {
 #define ARTERY_FONT_HEADER_VERSION 1u
 #define ARTERY_FONT_HEADER_MAGIC_NO 0x4d276a5cu
 #define ARTERY_FONT_FOOTER_MAGIC_NO 0x55ccb363u
+#define ARTERY_FONT_MAX_ARRAY_LENGTH 0x7fffffffu
 
 struct ArteryFontHeader {
     char tag[16];
@@ -101,9 +102,18 @@ uint32 paddedStringLength(const STRING &str) {
     return paddedLength(len+(len > 0));
 }
 
+inline uint32 remainingLength(uint32 sectionLength, uint32 consumed) {
+    return consumed <= sectionLength ? sectionLength-consumed : 0u;
 }
 
-#ifndef __BIG_ENDIAN__
+inline bool arrayFitsInto(uint32 count, uint32 elementSize, uint32 availableLength) {
+    return count <= availableLength/elementSize;
+}
+
+}
+
+// Big endian platforms are currently not supported
+#if !(defined(__BIG_ENDIAN__) || (defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) || defined(__ARMEB__) || defined(__AARCH64EB__) || defined(__MIPSEB__) || defined(__sparc__) || defined(__s390__))
 
 template <ReadFunction READ, typename REAL, template <typename> class LIST, class BYTE_ARRAY, class STRING>
 bool decode(ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &font, void *userData) {
@@ -124,9 +134,11 @@ bool decode(ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &font, void *userData) {
             ARTERY_FONT_DECODE_READ(dump, len); \
         } \
     }
-    #define ARTERY_FONT_DECODE_READ_STRING(str, len) { \
+    #define ARTERY_FONT_DECODE_READ_STRING(str, len, available) { \
         if ((len) > 0) { \
-            LIST<char> characters((len)+1); \
+            if ((len) >= (available)) \
+                return false; \
+            LIST<char> characters(int((len)+1)); \
             ARTERY_FONT_DECODE_READ((char *) characters, (len)+1); \
             ((char *) characters)[len] = '\0'; \
             (str) = STRING((const char *) characters, int(len)); \
@@ -150,8 +162,16 @@ bool decode(ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &font, void *userData) {
             return false;
         if (header.realType != internal::realTypeCode<REAL>())
             return false;
+        if (header.variantsLength > ARTERY_FONT_MAX_ARRAY_LENGTH || header.imagesLength > ARTERY_FONT_MAX_ARRAY_LENGTH || header.appendicesLength > ARTERY_FONT_MAX_ARRAY_LENGTH)
+            return false;
+        if (!(
+            internal::arrayFitsInto(header.variantCount, sizeof(internal::FontVariantHeader<REAL>), header.variantsLength) &&
+            internal::arrayFitsInto(header.imageCount, sizeof(internal::ImageHeader), header.imagesLength) &&
+            internal::arrayFitsInto(header.appendixCount, sizeof(internal::AppendixHeader), header.appendicesLength)
+        ))
+            return false;
         font.metadataFormat = (MetadataFormat) header.metadataFormat;
-        ARTERY_FONT_DECODE_READ_STRING(font.metadata, header.metadataLength);
+        ARTERY_FONT_DECODE_READ_STRING(font.metadata, header.metadataLength, ARTERY_FONT_MAX_ARRAY_LENGTH);
         variantCount = header.variantCount;
         imageCount = header.imageCount;
         appendixCount = header.appendixCount;
@@ -175,11 +195,15 @@ bool decode(ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &font, void *userData) {
         variant.fallbackVariant = header.fallbackVariant;
         variant.fallbackGlyph = header.fallbackGlyph;
         memcpy(&variant.metrics, header.metrics, sizeof(header.metrics));
-        ARTERY_FONT_DECODE_READ_STRING(variant.name, header.nameLength);
-        ARTERY_FONT_DECODE_READ_STRING(variant.metadata, header.metadataLength);
-        variant.glyphs = LIST<Glyph<REAL> >(header.glyphCount);
-        variant.kernPairs = LIST<KernPair<REAL> >(header.kernPairCount);
+        ARTERY_FONT_DECODE_READ_STRING(variant.name, header.nameLength, internal::remainingLength(variantsLength, totalLength-prevLength));
+        ARTERY_FONT_DECODE_READ_STRING(variant.metadata, header.metadataLength, internal::remainingLength(variantsLength, totalLength-prevLength));
+        if (!internal::arrayFitsInto(header.glyphCount, sizeof(Glyph<REAL>), internal::remainingLength(variantsLength, totalLength-prevLength)))
+            return false;
+        variant.glyphs = LIST<Glyph<REAL> >(int(header.glyphCount));
         ARTERY_FONT_DECODE_READ((Glyph<REAL> *) variant.glyphs, header.glyphCount*sizeof(Glyph<REAL>));
+        if (!internal::arrayFitsInto(header.kernPairCount, sizeof(KernPair<REAL>), internal::remainingLength(variantsLength, totalLength-prevLength)))
+            return false;
+        variant.kernPairs = LIST<KernPair<REAL> >(int(header.kernPairCount));
         ARTERY_FONT_DECODE_READ((KernPair<REAL> *) variant.kernPairs, header.kernPairCount*sizeof(KernPair<REAL>));
     }
     if (totalLength-prevLength != variantsLength)
@@ -201,8 +225,10 @@ bool decode(ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &font, void *userData) {
         image.rawBinaryFormat.orientation = (ImageOrientation) header.orientation;
         image.childImages = header.childImages;
         image.textureFlags = header.textureFlags;
-        ARTERY_FONT_DECODE_READ_STRING(image.metadata, header.metadataLength);
-        image.data = BYTE_ARRAY(header.dataLength);
+        ARTERY_FONT_DECODE_READ_STRING(image.metadata, header.metadataLength, internal::remainingLength(imagesLength, totalLength-prevLength));
+        if (header.dataLength > internal::remainingLength(imagesLength, totalLength-prevLength))
+            return false;
+        image.data = BYTE_ARRAY(int(header.dataLength));
         ARTERY_FONT_DECODE_READ((unsigned char *) image.data, header.dataLength);
         ARTERY_FONT_DECODE_REALIGN();
     }
@@ -214,8 +240,10 @@ bool decode(ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &font, void *userData) {
         FontAppendix<BYTE_ARRAY, STRING> &appendix = font.appendices[i];
         internal::AppendixHeader header;
         ARTERY_FONT_DECODE_READ(&header, sizeof(header));
-        ARTERY_FONT_DECODE_READ_STRING(appendix.metadata, header.metadataLength);
-        appendix.data = BYTE_ARRAY(header.dataLength);
+        ARTERY_FONT_DECODE_READ_STRING(appendix.metadata, header.metadataLength, internal::remainingLength(appendicesLength, totalLength-prevLength));
+        if (header.dataLength > internal::remainingLength(appendicesLength, totalLength-prevLength))
+            return false;
+        appendix.data = BYTE_ARRAY(int(header.dataLength));
         ARTERY_FONT_DECODE_READ((unsigned char *) appendix.data, header.dataLength);
         ARTERY_FONT_DECODE_REALIGN();
     }
@@ -263,7 +291,7 @@ bool encode(const ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &font, void *userDa
         uint32 len = (uint32) (str).length(); \
         if (len > 0) { \
             ARTERY_FONT_ENCODE_WRITE((const char *) (str), len); \
-            ARTERY_FONT_ENCODE_WRITE(padding, 1) \
+            ARTERY_FONT_ENCODE_WRITE(padding, 1); \
             ARTERY_FONT_ENCODE_REALIGN(); \
         } \
     }
@@ -384,11 +412,26 @@ bool encode(const ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &font, void *userDa
     #undef ARTERY_FONT_ENCODE_WRITE_STRING
 }
 
+#else
+
+template <ReadFunction READ, typename REAL, template <typename> class LIST, class BYTE_ARRAY, class STRING>
+bool decode(ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &, void *) {
+    static_assert(sizeof(REAL) == 0, "Artery Font decoding is currently not supported on big endian platforms");
+    return false;
+}
+
+template <WriteFunction WRITE, typename REAL, template <typename> class LIST, class BYTE_ARRAY, class STRING>
+bool encode(const ArteryFont<REAL, LIST, BYTE_ARRAY, STRING> &, void *) {
+    static_assert(sizeof(REAL) == 0, "Artery Font encoding is currently not supported on big endian platforms");
+    return false;
+}
+
 #endif
 
 #undef ARTERY_FONT_HEADER_TAG
 #undef ARTERY_FONT_HEADER_VERSION
 #undef ARTERY_FONT_HEADER_MAGIC_NO
 #undef ARTERY_FONT_FOOTER_MAGIC_NO
+#undef ARTERY_FONT_MAX_ARRAY_LENGTH
 
 }
